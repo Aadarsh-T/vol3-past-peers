@@ -1,0 +1,89 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu
+/bin/busybox mkdir -p /proc /sys /dev /run/netns /var/run /tmp /etc
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs t /run; mkdir -p /run/netns; ln -s /run /var/run 2>/dev/null
+exec >/dev/ttyS0 2>&1
+for m in $(cat /modules.order); do insmod /mods/$m || echo "INSMOD FAIL $m"; done
+hostname gw; echo "@@ kernel $(uname -r)"; echo "@@ HOST inode $(stat -L -c %i /proc/self/ns/net)"
+ip2 link set lo up
+ip2 netns add wan; ip2 netns add lan
+ip2 link add wan0 type veth peer name eth0 netns wan; ip2 link add lan0 type veth peer name eth0 netns lan
+ip2 addr add 192.0.2.1/24 dev wan0; ip2 addr add 192.168.56.1/24 dev lan0
+ip2 -6 addr add 2001:db8:1::1/64 dev wan0 nodad
+ip2 link set wan0 up; ip2 link set lan0 up
+W="ip2 netns exec wan"; L="ip2 netns exec lan"
+$W ip2 link set lo up; $W ip2 link set eth0 up; $W ip2 addr add 192.0.2.254/24 dev eth0; $W ip2 -6 addr add 2001:db8:1::254/64 dev eth0 nodad
+for a in 203.0.113.54 203.0.113.81 203.0.113.200 203.0.113.10 203.0.113.53 203.0.113.80 203.0.113.99 198.51.100.7 198.51.100.66; do $W ip2 addr add $a/32 dev lo; done
+$W ip2 -6 addr add 2001:db8:bad::7/128 dev lo nodad
+$W ip2 route add default via 192.0.2.1
+echo 'table inet f {
+ chain i { type filter hook input priority 0; tcp dport 5555 meta length > 200 drop
+ }
+}' > /wan.nft; $W nft -f /wan.nft || echo '@@ FAIL wan nft'
+$L ip2 link set lo up; $L ip2 link set eth0 up; $L ip2 addr add 192.168.56.20/24 dev eth0; $L ip2 route add default via 192.168.56.1
+ip2 route add default via 192.0.2.254; ip2 -6 route add default via 2001:db8:1::254
+echo 1 > /proc/sys/net/ipv4/ip_forward
+cat > /nat.nft <<N
+table ip nat {
+ chain pre { type nat hook prerouting priority -100; iifname "wan0" tcp dport 8443 dnat to 192.168.56.20:22; }
+ chain post { type nat hook postrouting priority 100; oifname "wan0" ip saddr 192.168.56.0/24 masquerade; }
+}
+table inet f {
+ chain i { type filter hook input priority 0; ct state invalid drop
+ }
+ chain o { type filter hook output priority 0; ct state new accept
+ }
+}
+N
+nft -f /nat.nft || echo '@@ FAIL nft'
+$W /bin/netdemo serve 22 203.0.113.53@53 203.0.113.54@53 80 443 4444 8080 5555 & $L /bin/netdemo serve 22 & sleep 1
+echo "@@ traffic"
+ip2 route get 203.0.113.10 || echo "@@ FAIL route"
+act() { echo "@@ T $(cut -d' ' -f1 /proc/uptime) $*"; }
+if grep -q mode=stress /proc/cmdline; then
+# 400 connections to 200 hosts, a wipe, then more and more use of memory
+$W ip2 route add local 100.64.0.0/16 dev lo; $W /bin/netdemo serve 9000 & sleep 1
+netdemo burst 100.64.1.1 9000 200 2
+echo "@@ TRUTH flows"; conntrack -L 2>/dev/null | grep 'dst=100\.64'; echo "@@ TRUTH metrics"; ip2 tcp_metrics show | grep '^100\.64'; echo "@@ TRUTH end"
+echo "@@ STEP full"; sleep 3
+conntrack -F 2>/dev/null; ip2 tcp_metrics flush; sleep 1
+echo "@@ STEP wiped"; sleep 3
+sleep 5; echo "@@ STEP idle"; sleep 3
+netdemo burst 100.64.9.1 9000 100 1; conntrack -F 2>/dev/null; sleep 1
+echo "@@ STEP reuse100"; sleep 3
+mount -t tmpfs -o size=120m big /tmp; dd if=/dev/zero of=/tmp/f bs=1M count=110 2>/dev/null; rm /tmp/f
+echo "@@ STEP memory110M"; sleep 3
+netdemo burst 100.64.17.1 9000 200 3; conntrack -F 2>/dev/null; sleep 1
+echo "@@ STEP reuse700"; sleep 4
+poweroff -f; fi
+act "victim tcp 203.0.113.10:443";       netdemo tcp 203.0.113.10 443 4096 0; sleep 2
+act "victim udp 203.0.113.53:53";        netdemo udp 203.0.113.53 53 40; sleep 2
+act "victim udp 4 quick packets 203.0.113.53:53"; netdemo udp 203.0.113.53 53 4000; sleep 1
+act "victim udp stream 203.0.113.54:53"; netdemo udpstream 203.0.113.54 53 40; sleep 1
+act "victim tcp6 2001:db8:bad::7:443";   netdemo tcp 2001:db8:bad::7 443 2048 0; sleep 2
+act "victim C2 tcp 198.51.100.7:4444";   netdemo tcp 198.51.100.7 4444 8192 1; sleep 2
+act "lan client via NAT 203.0.113.80:80"; $L /bin/netdemo tcp 203.0.113.80 80 4096 0; sleep 2
+act "attacker 198.51.100.66 -> :8443 -> lan ssh"; $W ip2 route add 192.0.2.1 dev eth0 src 198.51.100.66; $W /bin/netdemo tcp 192.0.2.1 8443 4096 1; sleep 2
+# a short-lived container: its own namespace, one connection, then it is removed
+ip2 netns add job; J="ip2 netns exec job"
+ip2 link add job0 type veth peer name eth0 netns job; ip2 addr add 10.77.0.1/24 dev job0; ip2 link set job0 up
+$J ip2 link set lo up; $J ip2 link set eth0 up; $J ip2 addr add 10.77.0.2/24 dev eth0; $J ip2 route add default via 10.77.0.1
+$W ip2 route add 10.77.0.0/24 via 192.0.2.1
+echo 'table inet f {
+ chain o { type filter hook output priority 0; ct state new accept
+ }
+}' > /job.nft; $J nft -f /job.nft || echo '@@ FAIL job nft'
+act "container tcp 203.0.113.200:8080"; $J /bin/netdemo tcp 203.0.113.200 8080 4096 0
+echo "@@ JOB inode $($J stat -L -c %i /proc/self/ns/net)"; $J conntrack -L 2>/dev/null; echo "@@ JOB tcp_metrics"; $J ip2 tcp_metrics show; echo "@@ JOB END"
+ip2 netns del job; act "container removed"; sleep 2
+act "victim LIVE tcp 203.0.113.99:22";   netdemo tcp 203.0.113.99 22 1024 100000 & sleep 2
+truth() { echo "@@ TRUTH $1 uptime $(cut -d' ' -f1 /proc/uptime) epoch $(date +%s)"; echo "@@ conntrack"; conntrack -L 2>/dev/null; conntrack -L -f ipv6 2>/dev/null; echo "@@ tcp_metrics"; ip2 tcp_metrics show; echo "@@ neigh"; ip2 -s neigh show; echo "@@ sockets"; cat /proc/net/tcp /proc/net/tcp6; echo "@@ END $1"; }
+# a connection whose data never arrives: small packets pass, the data does not
+act "victim STALLED tcp 203.0.113.81:5555"; netdemo tcp 203.0.113.81 5555 1024 100000 & sleep 2
+truth before
+echo "@@ DUMP1"; sleep 4   # the dump is taken here, with the machine stopped
+act "attacker wipes records"; ip2 route add blackhole 203.0.113.81/32; conntrack -F; ip2 tcp_metrics flush; ip2 neigh flush all; sleep 3
+truth after
+echo "@@ DUMP2"; sleep 4   # the dump is taken here, with the machine stopped
+poweroff -f
